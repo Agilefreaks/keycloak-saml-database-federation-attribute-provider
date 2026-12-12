@@ -3,13 +3,20 @@ package dev.agilefreaks.keycloak.saml;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.keycloak.component.ComponentModel;
 import org.keycloak.dom.saml.v2.assertion.AttributeStatementType;
 import org.keycloak.dom.saml.v2.assertion.AttributeType;
 import org.keycloak.models.ProtocolMapperModel;
+import org.keycloak.models.RealmModel;
 import org.keycloak.models.UserModel;
 import org.keycloak.models.UserSessionModel;
 
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -145,6 +152,195 @@ class DatabaseFederationSAMLAttributeMapperTest {
             mapper.transformAttributeStatement(attributeStatement, mappingModel, null, userSession, null);
 
             assertTrue(attributeStatement.getAttributes().isEmpty());
+        }
+    }
+
+    @Nested
+    class DatabaseConnection {
+
+        private static final String FEDERATION_ID = "federation-component-id";
+        private static final String QUERY = "SELECT name AS \"CompanyName\" FROM orgs WHERE id = ?";
+
+        @Test
+        void usesFederationConnectionWhenMapperHasNone() throws SQLException {
+            String url = "jdbc:h2:mem:federation_connection;DB_CLOSE_DELAY=-1";
+            createOrg(url, "federation_user", "federation-password", "From Federation");
+            RealmModel realm = realmWith(federation(url, "federation_user", "federation-password"));
+            UserSessionModel userSession = userSession(user("f:" + FEDERATION_ID + ":12345"), realm);
+
+            AttributeStatementType attributeStatement = new AttributeStatementType();
+
+            mapper.transformAttributeStatement(attributeStatement, mapperWithoutConnection(), null, userSession, null);
+
+            assertEquals(List.of("From Federation"), companyNames(attributeStatement));
+        }
+
+        @Test
+        void usesFederationLinkWhenUserIdNamesNoFederation() throws SQLException {
+            String url = "jdbc:h2:mem:federation_link_connection;DB_CLOSE_DELAY=-1";
+            createOrg(url, "federation_user", "federation-password", "From Federation");
+            RealmModel realm = realmWith(federation(url, "federation_user", "federation-password"));
+            UserModel user = user("local-user-id");
+            when(user.getFederationLink()).thenReturn(FEDERATION_ID);
+            UserSessionModel userSession = userSession(user, realm);
+
+            AttributeStatementType attributeStatement = new AttributeStatementType();
+
+            mapper.transformAttributeStatement(attributeStatement, mapperWithoutConnection(), null, userSession, null);
+
+            assertEquals(List.of("From Federation"), companyNames(attributeStatement));
+        }
+
+        @Test
+        void usesFederationConnectionWhenMapperUrlIsBlank() throws SQLException {
+            String url = "jdbc:h2:mem:blank_mapper_url;DB_CLOSE_DELAY=-1";
+            createOrg(url, "federation_user", "federation-password", "From Federation");
+            RealmModel realm = realmWith(federation(url, "federation_user", "federation-password"));
+            UserSessionModel userSession = userSession(user("f:" + FEDERATION_ID + ":12345"), realm);
+
+            AttributeStatementType attributeStatement = new AttributeStatementType();
+
+            mapper.transformAttributeStatement(attributeStatement,
+                    mapperWithConnection("   ", "", ""), null, userSession, null);
+
+            assertEquals(List.of("From Federation"), companyNames(attributeStatement));
+        }
+
+        @Test
+        void usesMapperConnectionWhenSet() throws SQLException {
+            String mapperUrl = "jdbc:h2:mem:mapper_connection;DB_CLOSE_DELAY=-1";
+            createOrg(mapperUrl, "mapper_user", "mapper-password", "From Mapper");
+            String federationUrl = "jdbc:h2:mem:ignored_federation_connection;DB_CLOSE_DELAY=-1";
+            createOrg(federationUrl, "federation_user", "federation-password", "From Federation");
+            RealmModel realm = realmWith(federation(federationUrl, "federation_user", "federation-password"));
+            UserSessionModel userSession = userSession(user("f:" + FEDERATION_ID + ":12345"), realm);
+
+            AttributeStatementType attributeStatement = new AttributeStatementType();
+
+            mapper.transformAttributeStatement(attributeStatement,
+                    mapperWithConnection(mapperUrl, "mapper_user", "mapper-password"), null, userSession, null);
+
+            assertEquals(List.of("From Mapper"), companyNames(attributeStatement));
+            verifyNoInteractions(realm);
+        }
+
+        @Test
+        void doesNotCompleteMapperConnectionFromFederation() throws SQLException {
+            String url = "jdbc:h2:mem:partial_mapper_connection;DB_CLOSE_DELAY=-1";
+            createOrg(url, "federation_user", "federation-password", "From Federation");
+            RealmModel realm = realmWith(federation(url, "federation_user", "federation-password"));
+            UserSessionModel userSession = userSession(user("f:" + FEDERATION_ID + ":12345"), realm);
+
+            AttributeStatementType attributeStatement = new AttributeStatementType();
+
+            // Should not throw — the mapper's own URL is used without credentials, and the failure is caught and logged
+            mapper.transformAttributeStatement(attributeStatement,
+                    mapperWithConnection(url, "", ""), null, userSession, null);
+
+            assertTrue(attributeStatement.getAttributes().isEmpty());
+            verifyNoInteractions(realm);
+        }
+
+        @Test
+        void skipsWhenMapperHasNoConnectionAndUserIsNotFederated() {
+            RealmModel realm = mock(RealmModel.class);
+            UserSessionModel userSession = userSession(user("local-user-id"), realm);
+
+            AttributeStatementType attributeStatement = new AttributeStatementType();
+
+            mapper.transformAttributeStatement(attributeStatement, mapperWithoutConnection(), null, userSession, null);
+
+            assertTrue(attributeStatement.getAttributes().isEmpty());
+            verifyNoInteractions(realm);
+        }
+
+        @Test
+        void skipsWhenFederationComponentIsMissing() {
+            RealmModel realm = mock(RealmModel.class);
+            when(realm.getComponent(FEDERATION_ID)).thenReturn(null);
+            UserSessionModel userSession = userSession(user("f:" + FEDERATION_ID + ":12345"), realm);
+
+            AttributeStatementType attributeStatement = new AttributeStatementType();
+
+            mapper.transformAttributeStatement(attributeStatement, mapperWithoutConnection(), null, userSession, null);
+
+            assertTrue(attributeStatement.getAttributes().isEmpty());
+        }
+
+        @Test
+        void skipsWhenFederationHasNoUrl() {
+            ComponentModel federation = federation("jdbc:h2:mem:unused", "federation_user", "federation-password");
+            federation.getConfig().remove("url");
+            UserSessionModel userSession = userSession(user("f:" + FEDERATION_ID + ":12345"), realmWith(federation));
+
+            AttributeStatementType attributeStatement = new AttributeStatementType();
+
+            mapper.transformAttributeStatement(attributeStatement, mapperWithoutConnection(), null, userSession, null);
+
+            assertTrue(attributeStatement.getAttributes().isEmpty());
+        }
+
+        // The first connection to an H2 in-memory database creates it, owned by that user and password
+        private void createOrg(String url, String dbUser, String dbPassword, String name) throws SQLException {
+            try (Connection conn = DriverManager.getConnection(url, dbUser, dbPassword);
+                Statement stmt = conn.createStatement()) {
+                stmt.execute("CREATE TABLE orgs (id VARCHAR(20), name VARCHAR(50))");
+                stmt.execute("INSERT INTO orgs VALUES ('12345', '" + name + "')");
+            }
+        }
+
+        private ComponentModel federation(String url, String dbUser, String dbPassword) {
+            ComponentModel federation = new ComponentModel();
+            federation.setId(FEDERATION_ID);
+            federation.put("url", url);
+            federation.put("user", dbUser);
+            federation.put("password", dbPassword);
+            return federation;
+        }
+
+        private RealmModel realmWith(ComponentModel federation) {
+            RealmModel realm = mock(RealmModel.class);
+            when(realm.getComponent(FEDERATION_ID)).thenReturn(federation);
+            return realm;
+        }
+
+        private UserModel user(String id) {
+            UserModel user = mock(UserModel.class);
+            when(user.getId()).thenReturn(id);
+            when(user.getFirstAttribute("external_id")).thenReturn("12345");
+            when(user.getUsername()).thenReturn("testuser");
+            return user;
+        }
+
+        private UserSessionModel userSession(UserModel user, RealmModel realm) {
+            UserSessionModel userSession = mock(UserSessionModel.class);
+            when(userSession.getUser()).thenReturn(user);
+            when(userSession.getRealm()).thenReturn(realm);
+            return userSession;
+        }
+
+        private ProtocolMapperModel mapperWithoutConnection() {
+            ProtocolMapperModel mappingModel = new ProtocolMapperModel();
+            Map<String, String> config = new HashMap<>();
+            config.put(DatabaseFederationSAMLAttributeMapper.CONFIG_DB_QUERY, QUERY);
+            mappingModel.setConfig(config);
+            return mappingModel;
+        }
+
+        private ProtocolMapperModel mapperWithConnection(String url, String dbUser, String dbPassword) {
+            ProtocolMapperModel mappingModel = mapperWithoutConnection();
+            mappingModel.getConfig().put(DatabaseFederationSAMLAttributeMapper.CONFIG_DB_URL, url);
+            mappingModel.getConfig().put(DatabaseFederationSAMLAttributeMapper.CONFIG_DB_USER, dbUser);
+            mappingModel.getConfig().put(DatabaseFederationSAMLAttributeMapper.CONFIG_DB_PASSWORD, dbPassword);
+            return mappingModel;
+        }
+
+        private List<Object> companyNames(AttributeStatementType attributeStatement) {
+            return attributeStatement.getAttributes().stream()
+                    .map(AttributeStatementType.ASTChoiceType::getAttribute)
+                    .filter(attribute -> attribute.getName().equals("CompanyName"))
+                    .flatMap(attribute -> attribute.getAttributeValue().stream())
+                    .toList();
         }
     }
 
